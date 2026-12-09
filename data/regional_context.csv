@@ -1,0 +1,4 @@
+year,region,metric,value,source,is_sample
+2022,Rawalpindi,reported_road_accidents,1200,sample/illustrative,1
+2022,Punjab,reported_road_accidents,18000,sample/illustrative,1
+2023,Pakistan,reported_road_accidents,25000,sample/illustrative,1
