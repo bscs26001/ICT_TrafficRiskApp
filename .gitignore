@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.db
+*.sqlite*
+artifacts/*.joblib
+data/rawalpindi_rta.xlsx
+data/rawalpindi_rta.csv
+.streamlit/secrets.toml
+.ipynb_checkpoints/
