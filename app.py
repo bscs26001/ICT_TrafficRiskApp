@@ -1,53 +1,143 @@
-"""Streamlit road accident risk dashboard. Run: streamlit run app.py"""
-import streamlit as st
-import pandas as pd
-from src.ingest import ensure_demo
-from src.db import load_roads_df,load_accidents_df,load_regional_context_df,log_risk_assessment
-from src.scoring import load_model_bundle,score_road_risk,explain_risk_factors
-from src.weather_api import fetch_live_weather
-from src.models import derive_lighting
+"""Road crash history explorer with a built-in, interactive heatmap."""
+from pathlib import Path
 
-st.set_page_config(page_title='Road Risk | Rawalpindi',page_icon='🚦',layout='wide')
-st.title('🚦 Road Accident & Type Risk Assessment')
-st.caption('Educational decision-support prototype • Rawalpindi, Pakistan')
-st.info('Limitations: crash records can be under-reported. Lighting/weather may be derived or sampled. Risk shares describe patterns in the available data; they do not establish cause or predict an individual crash.')
+import pandas as pd
+import pydeck as pdk
+import streamlit as st
+
+from src.db import init_db, load_accidents_df
+from src.road_view import prepare_geolocated_crashes
+
+
+ROOT = Path(__file__).resolve().parent
+TORONTO_CSV = ROOT / "data" / "Motor Vehicle Collisions with KSI Data - 4326.csv"
+
+
+@st.cache_data(show_spinner="Loading the included crash map data…")
+def load_included_map(path, modified):
+    raw = pd.read_csv(path, low_memory=False)
+    return prepare_geolocated_crashes(raw, "Toronto, Canada")
+
+
+st.set_page_config(page_title="Road safety heatmap", page_icon="🛣️", layout="wide")
+st.title("🛣️ Road safety heatmap")
+st.write("See where serious road crashes have been recorded, which roads they involved, and the crash types reported.")
+st.caption("This map shows past reports. It does not predict your personal chance of a crash.")
+
 try:
-    conn=ensure_demo(); roads=load_roads_df(conn); accidents=load_accidents_df(conn); regional=load_regional_context_df(conn)
-except Exception as e:
-    st.error(f'Database could not be initialized: {e}'); st.stop()
-if roads.empty or accidents.empty:
-    st.warning('Database is empty. Run `python -m src.ingest --seed-demo`, then reload this page. To import real records: `python -m src.ingest --file data/rawalpindi_rta.csv`.'); st.stop()
+    conn = init_db()
+    accidents = load_accidents_df(conn)
+except Exception as exc:
+    st.error(f"The local project data could not be opened: {exc}")
+    st.stop()
+
 with st.sidebar:
-    st.header('Scenario')
-    road_name=st.selectbox('Road / corridor',roads.road_name.tolist())
-    hour=st.slider('Hour of day',0,23,17); dow=st.selectbox('Day of week',list(range(7)),format_func=lambda x:['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'][x])
-    road=roads[roads.road_name==road_name].iloc[0]
-    automatic_light=derive_lighting(pd.Timestamp.now(tz='Asia/Karachi').replace(hour=hour,minute=0).to_pydatetime(),latitude=road.latitude or 33.5651,longitude=road.longitude or 73.0169)
-    light=st.selectbox('Lighting (derived default; editable)', ['daylight','dusk_dawn','dark','unknown'],index=['daylight','dusk_dawn','dark','unknown'].index(automatic_light))
-    live=fetch_live_weather(float(road.latitude or 33.5651),float(road.longitude or 73.0169),conn)
-    weather=st.selectbox('Weather (live default; editable)',['clear','rain','fog','wind','dust_haze','other','unknown'],index=['clear','rain','fog','wind','dust_haze','other','unknown'].index(live.weather_condition if live.weather_condition in ['clear','rain','fog','wind','dust_haze','other','unknown'] else 'unknown'))
-    st.caption(f'Weather source: {live.source} • {live.observed_at}')
-bundle=load_model_bundle(); result=score_road_risk(road.road_class,road.junction_type,hour,dow,light,weather,bundle)
-try: log_risk_assessment(conn,int(road.road_id),hour,dow,light,weather,result['risk_probability'],result['type_probabilities'],result['model_version']); conn.commit()
-except Exception: pass
-c1,c2,c3=st.columns(3); c1.metric('Relative incident risk index',f"{result['risk_probability']:.0%}"); c2.metric('Model',result['model_version']); c3.metric('Incidents in database',f'{len(accidents):,}')
-st.subheader('Incident type risk shares')
-names={'vehicle_collision':'Vehicle collision','pedestrian':'Pedestrian','single_vehicle':'Single vehicle','other':'Other'}
-shares=pd.DataFrame({'Incident type':[names.get(k,k) for k in result['type_probabilities']],'Relative share':list(result['type_probabilities'].values())}).set_index('Incident type')
-st.bar_chart(shares)
-left,right=st.columns(2)
+    st.header("Map options")
+    uploaded = st.file_uploader("Optional: use another geolocated crash file", type=["csv", "xlsx"])
+
+try:
+    if uploaded is None:
+        if not TORONTO_CSV.exists():
+            st.error(f"The included map dataset is missing: {TORONTO_CSV.name}. Keep it in the project's data folder.")
+            st.stop()
+        source, stats = load_included_map(str(TORONTO_CSV), TORONTO_CSV.stat().st_mtime)
+        source_label = "Toronto, Canada — killed or seriously injured crashes"
+    else:
+        incoming = pd.read_excel(uploaded) if uploaded.name.lower().endswith(".xlsx") else pd.read_csv(uploaded, low_memory=False)
+        source, stats = prepare_geolocated_crashes(incoming, uploaded.name.rsplit(".", 1)[0])
+        source_label = uploaded.name
+except (ValueError, OSError, pd.errors.ParserError) as exc:
+    st.error(f"Could not prepare the map data: {exc}")
+    st.stop()
+
+if uploaded is None:
+    st.info("The heatmap is ready from the dataset included with the project. This map is Toronto, Canada; the supplied Pakistan file has no road names or coordinates, so it cannot yet create a Pakistan road heatmap.")
+st.caption(f"Source rows: {stats['source_rows']:,} → {stats['crashes']:,} mapped crash events after grouping repeated collision IDs; {stats['invalid_location_rows']:,} rows with unusable coordinates are omitted.")
+
+valid_dates = source["date"].dropna()
+if not valid_dates.empty:
+    min_year, max_year = int(valid_dates.dt.year.min()), int(valid_dates.dt.year.max())
+    if min_year < max_year:
+        chosen_years = st.slider("Years to show", min_year, max_year, (min_year, max_year))
+        source = source[source["date"].isna() | source["date"].dt.year.between(*chosen_years)]
+
+types = sorted(source["crash_type"].dropna().unique().tolist())
+selected_type = st.selectbox("Show crash type", ["All crash types"] + types)
+view = source if selected_type == "All crash types" else source[source["crash_type"] == selected_type]
+
+if view.empty:
+    st.warning("No crash records match these filters. Choose a wider year range or another crash type.")
+    st.stop()
+
+summary_cols = st.columns(3)
+summary_cols[0].metric("Crashes in view", f"{len(view):,}")
+summary_cols[1].metric("Roads / intersections", f"{view['road'].nunique():,}")
+summary_cols[2].metric("Dataset", "Toronto KSI" if uploaded is None else "Uploaded file")
+
+st.subheader(f"Crash concentration — {source_label}")
+st.write("Brighter, warmer areas mean more recorded crashes are close together. Use the crash-type and year filters to explore patterns.")
+show_points = st.checkbox("Show individual crash points over the heatmap", value=False)
+heat = pdk.Layer(
+    "HeatmapLayer",
+    data=view,
+    get_position="[longitude, latitude]",
+    get_weight=1,
+    radius_pixels=42,
+    intensity=1.15,
+    threshold=0.035,
+    pickable=False,
+)
+layers = [heat]
+if show_points:
+    layers.append(pdk.Layer(
+        "ScatterplotLayer", data=view, get_position="[longitude, latitude]",
+        get_radius=32, get_fill_color=[26, 75, 160, 150], pickable=True,
+    ))
+center = [float(view["longitude"].median()), float(view["latitude"].median())]
+deck = pdk.Deck(
+    layers=layers,
+    initial_view_state=pdk.ViewState(latitude=center[1], longitude=center[0], zoom=11, pitch=0),
+    tooltip={"text": "{road}\nCrash type: {crash_type}"},
+    map_style="light",
+)
+st.pydeck_chart(deck, width="stretch", height=560)
+st.caption("Heatmap intensity shows clusters of recorded crashes, not crashes per driver or per kilometre. This dataset contains killed-or-seriously-injured cases only.")
+
+left, right = st.columns([3, 2])
 with left:
-    st.subheader('Factors to review');
-    for item in explain_risk_factors(road_class=road.road_class,junction_type=road.junction_type,hour_of_day=hour,day_of_week=dow,lighting=light,weather_condition=weather): st.write('• '+item)
+    st.subheader("Roads with the most recorded crashes")
+    road_counts = (view.groupby("road", dropna=False)
+                   .agg(**{"Recorded crashes": ("road", "size"), "Most common crash type": ("crash_type", lambda s: s.mode().iloc[0] if not s.mode().empty else "Not recorded")})
+                   .sort_values("Recorded crashes", ascending=False)
+                   .head(25).reset_index().rename(columns={"road": "Road / intersection"}))
+    st.dataframe(road_counts, width="stretch", hide_index=True)
 with right:
-    st.subheader('Observed hotspot records')
-    filtered=accidents[(accidents.is_proxy==0)&(accidents.road_name==road_name)]
-    coords=filtered.dropna(subset=['latitude','longitude'])
-    if not coords.empty: st.map(coords.rename(columns={'latitude':'lat','longitude':'lon'})[['lat','lon']])
-    st.dataframe(filtered[['occurred_at','accident_type','severity','lighting','weather_condition']].head(30),use_container_width=True,hide_index=True)
-st.subheader('Regional context (kept separate from incident-level training)')
-if regional.empty: st.caption('No regional context rows loaded yet.')
-else:
-    st.dataframe(regional,use_container_width=True,hide_index=True)
-    st.caption('Sample/illustrative rows are explicitly flagged. Replace with verified official aggregate data when available.')
-st.caption('Data provenance: Rawalpindi incident seed records are synthetic until a real dataset is imported. Public dataset reference: Harvard Dataverse DOI 10.7910/DVN/4VGTDR. Weather API: Open-Meteo. Proxy records are excluded from this view and training workflow.')
+    st.subheader("Crash types in view")
+    st.bar_chart(view["crash_type"].value_counts().rename_axis("Crash type"))
+
+with st.expander("Pakistan data included with the project"):
+    pakistan = accidents[accidents["source_dataset"].eq("rawalpindi_rescue1122")].copy() if "source_dataset" in accidents else pd.DataFrame()
+    if pakistan.empty:
+        st.write("The Pakistan CSV is included, but has not yet been imported into the project's local database.")
+        st.code("python -m src.ingest --file data/RTA.csv", language="powershell")
+    else:
+        st.write("These Rawalpindi Rescue 1122 source rows provide Pakistan injury and cause patterns. They have no road names or map coordinates, so they cannot be plotted on the road heatmap.")
+        a, b, c = st.columns(3)
+        a.metric("Pakistan source rows", f"{len(pakistan):,}")
+        b.metric("Rows marked fatal", f"{int(pakistan['accident_class'].fillna('').str.casefold().eq('fatal').sum()):,}")
+        c.metric("Road locations in file", "0")
+        p1, p2 = st.columns(2)
+        with p1:
+            st.write("Recorded injury types")
+            st.bar_chart(pakistan["injury_type"].fillna("Not recorded").value_counts())
+        with p2:
+            st.write("Recorded causes")
+            st.bar_chart(pakistan["cause"].fillna("Not recorded").value_counts().head(12))
+        st.caption("Repeated EcNumber values mean these are source-row counts, not verified unique-crash totals. The international Toronto heatmap must not be described as Pakistan road data.")
+
+with st.expander("Data source and how to read this map"):
+    st.markdown("""
+The default dataset is the [City of Toronto killed-or-seriously-injured collision dataset](https://open.toronto.ca/dataset/motor-vehicle-collisions-involving-killed-or-seriously-injured-persons/), already included in `data/`. It provides collision locations, road names, and impact type. Its source rows can represent people involved in the same collision; this app groups rows by collision ID before counting crashes.
+
+Road totals describe this dataset and its years. They are not adjusted for traffic volume, road length, or reporting coverage, so higher totals mean more records—not necessarily higher danger per trip. The Pakistan Rescue 1122 file remains the local priority, but needs geocoded road locations before a Pakistan heatmap can be made accurately.
+""")
