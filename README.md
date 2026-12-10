@@ -1,47 +1,42 @@
-# Road Accident & Type Risk Assessment
+# Road safety heatmap
 
-A first-semester BS CS project prototype for exploring Rawalpindi road incident patterns. It uses SQLite, Streamlit, Open-Meteo's free APIs, a transparent heuristic until a trained model is available, and a reproducible synthetic seed so the app runs without downloads.
+A mobile-friendly crash history explorer. The default screen automatically loads the included, geolocated Toronto killed-or-seriously-injured (KSI) dataset and displays an interactive heatmap, crash-type filters, a year filter, and roads/intersections with the most recorded crashes. No data upload is needed to see the map.
 
-## Quick start
+The project also includes Pakistan Rescue 1122 records. They provide valuable Rawalpindi injury and cause patterns, but have no road names or coordinates. The app displays those Pakistan summaries separately and never pretends that Toronto locations are in Pakistan. A Pakistan road heatmap requires a Pakistan crash file with verified road/intersection names and coordinates.
 
-Use Python 3.10 or newer. From this directory:
+## First run (Windows PowerShell)
 
-```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-python -m src.ingest --seed-demo
-python verify_project.py
+Open PowerShell in the project folder:
+
+```powershell
+py -3.15 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app also seeds its SQLite database automatically on first run. To import the Harvard Dataverse Rawalpindi file (DOI `10.7910/DVN/4VGTDR`), place a CSV or XLSX at `data/rawalpindi_rta.csv` or pass its path:
+The heatmap appears automatically using `data/Motor Vehicle Collisions with KSI Data - 4326.csv`. If desired, import Pakistan's source rows once to activate its summaries:
 
-```bash
-python -m src.ingest --file data/rawalpindi_rta.csv
+```powershell
+python -m src.ingest --file data/RTA.csv
 ```
 
-Column names are inferred from common variants. Review the inferred fields and mappings for the supplied workbook before using results. Regional aggregates go into `data/regional_context.csv` and the separate `regional_context` table; never append these aggregate rows to incident training data. Proxy/test records carry `is_proxy=1` and must be excluded from Pakistani training and public outputs.
+Then reload the app. If `py -3.15` is not available, use `py --list` to check installed versions, then create the environment with the supported Python version you installed, for example `py -3.12 -m venv .venv`. macOS/Linux users can create the environment with `python3 -m venv .venv` and activate it with `source .venv/bin/activate`.
 
-## Team split (4–5 students)
+## Heatmap and road totals
 
-1. Data inspection, cleaning, and column mapping.
-2. SQLite schema, ingestion, and data provenance.
-3. Weather API, cache, and lighting derivation.
-4. Exploratory analysis and model pipeline in the notebook.
-5. Streamlit dashboard, README, and integration (can be shared by a four-person team).
+The default map is Toronto, Canada, and only includes killed-or-seriously-injured collisions. It groups rows sharing a collision ID so that multiple injured people in one collision are not counted as separate crashes. Brighter/warmer map areas show clusters of recorded collision locations. Choose a crash type and year range to explore patterns. The table ranks named roads/intersections by the number of crashes in the selected data.
 
-## Data and interpretation
+An optional sidebar upload can replace the displayed map for that session with another CSV or XLSX that has latitude, longitude, a road/location name, and crash type. Common Toronto field names are supported. The included Toronto dataset works out of the box; users do not need to supply it themselves.
 
-The demo seed is synthetic and not an official Rawalpindi statistic. The public Harvard Dataverse record dataset is the intended primary incident source; first verify its license, column meanings, coverage, and any data-use conditions. Crash records may undercount incidents, particularly less severe events. Lighting can be derived from sun position/time where it is not observed, and weather can be joined from Open-Meteo rather than recorded by police. Such fields are labeled with provenance in the database. Regional sample numbers are illustrative placeholders and must be replaced before presentation as facts. Associations in the dashboard are descriptive and do not establish causation or individual crash probability.
+The default dataset is from the [City of Toronto Open Data Portal](https://open.toronto.ca/dataset/motor-vehicle-collisions-involving-killed-or-seriously-injured-persons/) and is published under the Open Government Licence – Toronto. Preserve attribution and check the portal's current licence terms if redistributing the data.
 
-Open-Meteo requests need internet access; the app uses a cached value or an `unknown` fallback when offline. No API key is required. SQLite is local and the app does not transmit accident records to Open-Meteo.
+## How to interpret the results
 
-## Notebook and model
+The map describes recorded historical crashes. It does not calculate crash probability for each trip or prove a road is dangerous. Counts are not adjusted for traffic volume, road length, reporting coverage, or differences between datasets. Compare only datasets with compatible locations, time periods, and definitions.
 
-Run `jupyter notebook notebooks/01_eda_and_train.ipynb`. It inspects non-proxy rows, plots basic crosstabs, trains a class-balanced Random Forest, and writes `artifacts/risk_model.joblib`. If no trained bundle exists, the dashboard uses `heuristic-v0.1`; this is an illustrative relative score, not a calibrated probability.
+The supplied Pakistan `RTA.csv` has repeated `EcNumber` values across dates/years and lacks road names/coordinates. Its totals are shown as source rows, not unique crashes. Do not add guessed locations to it. Existing synthetic demo records in an older SQLite database are not used in the heatmap or Pakistan source summaries.
 
-## Streamlit Community Cloud
+## Mobile and hosting
 
-Push this folder to a GitHub repository, select `app.py` as the app entry point, and set the Python version to a supported version matching `requirements.txt`. The sample app uses a local SQLite file, which is ephemeral on hosted restarts; use a persistent database service for long-lived data. Do not upload restricted raw records or secrets to a public repository.
+This is a responsive Streamlit web app, not a native Android APK or iOS App Store app. Deploy it to a web host, then open its HTTPS address on a phone. Android users may be able to add that page to their home screen. The included data CSV must be committed with the project so the hosted app can load it automatically. A native store app would require a separate mobile client.
