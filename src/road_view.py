@@ -36,6 +36,11 @@ def _text(value, fallback):
     return str(value).strip()
 
 
+def _clean_crash_type(value):
+    text = _text(value, "")
+    return re.sub(r"\s*\(internal code\)\s*", " ", text, flags=re.IGNORECASE).strip()
+
+
 def read_crash_file(file, filename=None):
     """Read CSVs with common Windows encodings and correctly detect renamed XLSX files."""
     name = (filename or getattr(file, "name", "")).casefold()
@@ -79,9 +84,9 @@ def prepare_geolocated_crashes(frame, dataset_name="Uploaded dataset"):
     else:
         out["road"] = first
     if cols["crash_type"]:
-        out["crash_type"] = frame.loc[out.index, cols["crash_type"]].map(lambda v: _text(v, "Type not recorded"))
+        out["crash_type"] = frame.loc[out.index, cols["crash_type"]].map(_clean_crash_type)
     else:
-        out["crash_type"] = "Type not recorded"
+        out["crash_type"] = ""
     if cols["serious"]:
         raw_severity = frame.loc[out.index, cols["serious"]]
         numeric_severity = pd.to_numeric(raw_severity, errors="coerce")
