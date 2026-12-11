@@ -49,7 +49,7 @@ class RoadSegment:
 
 @dataclass
 class AccidentRecord:
-    road_name:str; occurred_at:datetime; accident_type:str='other'; road_class:str='unknown'; junction_type:str='unknown'; severity:str='unknown'; lighting:str='unknown'; lighting_source:str='dataset'; weather_condition:str='unknown'; weather_source:str='dataset'; latitude:float=33.5651; longitude:float=73.0169; source_dataset:str='seed_demo'; is_proxy:int=0
+    road_name:str; occurred_at:datetime; accident_type:str='other'; road_class:str='unknown'; junction_type:str='unknown'; severity:str='unknown'; lighting:str='unknown'; lighting_source:str='dataset'; weather_condition:str='unknown'; weather_source:str='dataset'; latitude:Optional[float]=None; longitude:Optional[float]=None; source_dataset:str='seed_demo'; is_proxy:int=0; source_record_id:Optional[str]=None; ec_number:Optional[str]=None; data_grain:str='incident'; accident_class:Optional[str]=None; injury_type:Optional[str]=None; patient_status:Optional[str]=None; cause:Optional[str]=None
     def __post_init__(self):
         if isinstance(self.occurred_at,str): self.occurred_at=datetime.fromisoformat(self.occurred_at.replace('Z','+00:00'))
         if self.accident_type not in VALID_ACCIDENT_TYPES: self.accident_type='other'

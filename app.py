@@ -1,143 +1,181 @@
-"""Road crash history explorer with a built-in, interactive heatmap."""
+"""Road safety maps: Toronto road-level crashes and custom data views."""
 from pathlib import Path
 
 import pandas as pd
+import matplotlib.pyplot as plt
 import pydeck as pdk
 import streamlit as st
 
-from src.db import init_db, load_accidents_df
-from src.road_view import prepare_geolocated_crashes
-
+from src.road_view import prepare_geolocated_crashes, read_crash_file
+from src.map_generator import (
+    categorical_columns, coordinate_records, looks_like_data_dictionary,
+    numeric_columns,
+)
 
 ROOT = Path(__file__).resolve().parent
-TORONTO_CSV = ROOT / "data" / "Motor Vehicle Collisions with KSI Data - 4326.csv"
+DATA = ROOT / "data"
+TORONTO_FILE = DATA / "Motor Vehicle Collisions with KSI Data - 4326.csv"
+TORONTO_VIEW_BOUNDS = [[-80.1, 43.45], [-78.65, 44.0]]
+TORONTO_BASE_ZOOM = 10.3
 
 
-@st.cache_data(show_spinner="Loading the included crash map data…")
-def load_included_map(path, modified):
-    raw = pd.read_csv(path, low_memory=False)
-    return prepare_geolocated_crashes(raw, "Toronto, Canada")
+def bounded_map_view(bounds):
+    return pdk.View(
+        type="MapView",
+        controller={
+            "dragPan": True,
+            "scrollZoom": True,
+            "doubleClickZoom": True,
+            "dragRotate": False,
+            "maxBounds": bounds,
+        },
+    )
 
 
-st.set_page_config(page_title="Road safety heatmap", page_icon="🛣️", layout="wide")
-st.title("🛣️ Road safety heatmap")
-st.write("See where serious road crashes have been recorded, which roads they involved, and the crash types reported.")
-st.caption("This map shows past reports. It does not predict your personal chance of a crash.")
+st.set_page_config(page_title="Road safety maps", page_icon="🛣️", layout="wide")
+st.title("🛣️ Road safety maps")
+st.write("Explore the included street heatmap or create a visualization from your own data.")
 
-try:
-    conn = init_db()
-    accidents = load_accidents_df(conn)
-except Exception as exc:
-    st.error(f"The local project data could not be opened: {exc}")
-    st.stop()
+toronto_tab, generator_tab = st.tabs(["Street heatmap", "Generate a map"])
 
-with st.sidebar:
-    st.header("Map options")
-    uploaded = st.file_uploader("Optional: use another geolocated crash file", type=["csv", "xlsx"])
-
-try:
-    if uploaded is None:
-        if not TORONTO_CSV.exists():
-            st.error(f"The included map dataset is missing: {TORONTO_CSV.name}. Keep it in the project's data folder.")
-            st.stop()
-        source, stats = load_included_map(str(TORONTO_CSV), TORONTO_CSV.stat().st_mtime)
-        source_label = "Toronto, Canada — killed or seriously injured crashes"
+with toronto_tab:
+    st.subheader("Toronto, Canada — street and intersection crash history")
+    st.caption("The included records contain road names and coordinates. Search for a road, choose a crash type, or narrow the year range.")
+    if not TORONTO_FILE.exists():
+        st.error("The included Toronto map file is missing from the project's data folder.")
+        st.stop()
+    @st.cache_data(show_spinner="Loading street-level crash records…")
+    def load_toronto(path, modified):
+        with open(path, "rb") as source:
+            frame = read_crash_file(source, path)
+        return prepare_geolocated_crashes(frame, "Toronto, Canada")
+    road_data, data_counts = load_toronto(str(TORONTO_FILE), TORONTO_FILE.stat().st_mtime)
+    min_date, max_date = road_data["date"].min(), road_data["date"].max()
+    st.caption(f"{data_counts['crashes']:,} mapped crash events • {min_date:%Y}–{max_date:%Y} • repeated collision IDs counted once")
+    if pd.notna(min_date) and pd.notna(max_date) and min_date.year < max_date.year:
+        years = st.slider("Years to show", int(min_date.year), int(max_date.year), (int(min_date.year), int(max_date.year)), key="toronto_years")
+        road_data = road_data[road_data["date"].isna() | road_data["date"].dt.year.between(*years)]
+    type_choices = ["All crash types"] + sorted(value for value in road_data["crash_type"].dropna().unique().tolist() if str(value).strip())
+    chosen_type = st.selectbox("Crash type", type_choices, key="toronto_type")
+    if chosen_type != "All crash types":
+        road_data = road_data[road_data["crash_type"] == chosen_type]
+    road_choices = ["All roads and intersections"] + sorted(road_data["road"].dropna().unique().tolist())
+    chosen_road = st.selectbox("Find a road or intersection", road_choices, key="toronto_road")
+    if chosen_road != "All roads and intersections":
+        road_data = road_data[road_data["road"] == chosen_road]
+    points = st.checkbox("Show crash locations on the heatmap", value=True)
+    if road_data.empty:
+        st.info("No records match these choices. Widen the year range or choose another road or crash type.")
+        st.stop()
+    heat = pdk.Layer("HeatmapLayer", data=road_data, get_position="[longitude, latitude]", get_weight=1, radius_pixels=42, intensity=1.15, threshold=0.035)
+    layers = [heat]
+    if points:
+        layers.append(pdk.Layer("ScatterplotLayer", data=road_data, get_position="[longitude, latitude]", get_radius=32, get_fill_color=[26, 75, 160, 150], pickable=True))
+    if chosen_road != "All roads and intersections":
+        center = [float(road_data["longitude"].median()), float(road_data["latitude"].median())]
+        zoom = 13
     else:
-        incoming = pd.read_excel(uploaded) if uploaded.name.lower().endswith(".xlsx") else pd.read_csv(uploaded, low_memory=False)
-        source, stats = prepare_geolocated_crashes(incoming, uploaded.name.rsplit(".", 1)[0])
-        source_label = uploaded.name
-except (ValueError, OSError, pd.errors.ParserError) as exc:
-    st.error(f"Could not prepare the map data: {exc}")
-    st.stop()
+        center = [-79.38, 43.72]
+        zoom = TORONTO_BASE_ZOOM
+    deck = pdk.Deck(
+        layers=layers,
+        views=[bounded_map_view(TORONTO_VIEW_BOUNDS)],
+        initial_view_state=pdk.ViewState(
+            latitude=center[1], longitude=center[0], zoom=zoom,
+            min_zoom=TORONTO_BASE_ZOOM, max_zoom=17,
+        ),
+        tooltip={"text": "{road}\nCrash type: {crash_type}"}, map_style="light",
+    )
+    st.pydeck_chart(deck, width="stretch", height=560)
+    roads = road_data.groupby("road").agg(**{"Recorded crashes": ("road", "size"), "Most common type": ("crash_type", lambda x: x.mode().iloc[0] if not x.mode().empty else "")}).sort_values("Recorded crashes", ascending=False).head(25).reset_index().rename(columns={"road": "Road / intersection"})
+    st.subheader("Roads with the most records")
+    st.dataframe(roads, width="stretch", hide_index=True)
+    st.caption("These historical counts are not adjusted for traffic volume, so they are not a crash chance per journey.")
 
-if uploaded is None:
-    st.info("The heatmap is ready from the dataset included with the project. This map is Toronto, Canada; the supplied Pakistan file has no road names or coordinates, so it cannot yet create a Pakistan road heatmap.")
-st.caption(f"Source rows: {stats['source_rows']:,} → {stats['crashes']:,} mapped crash events after grouping repeated collision IDs; {stats['invalid_location_rows']:,} rows with unusable coordinates are omitted.")
+with generator_tab:
+    st.subheader("Create a map or data view")
+    st.write("Add a CSV or Excel file. Coordinates and street names are optional. The generator creates a geographic heatmap when coordinates are available and otherwise summarizes the columns you provide.")
+    uploaded = st.file_uploader("Choose a data file", type=["csv", "xlsx"], key="generated_map_upload")
+    if uploaded is not None:
+        try:
+            frame = read_crash_file(uploaded, uploaded.name)
+            if looks_like_data_dictionary(frame, uploaded.name):
+                st.warning("This file is a data dictionary: it describes the dataset's fields but does not contain crash records or coordinates, so it cannot produce a crash map.")
+                st.caption("Upload the actual crash records CSV (the file named h9gi-nx95.csv), not MVCollisionsDataDictionary_20190813_ERD.csv.")
+                st.link_button("Open the NYC crash records download page", "https://data.cityofnewyork.us/Public-Safety/Motor-Vehicle-Collisions-Crashes/h9gi-nx95/data")
+            elif frame.empty or len(frame.columns) == 0:
+                st.warning("This file has no data rows to visualize.")
+            else:
+                st.caption(f"{len(frame):,} rows · {len(frame.columns):,} columns")
+                points, coordinate_info = coordinate_records(frame)
+                if points is not None and not points.empty:
+                    st.markdown("**Geographic heatmap** · plotted from the latitude and longitude values in your file.")
+                    if coordinate_info["valid"] < len(frame):
+                        st.caption(f"Showing {coordinate_info['valid']:,} rows with valid coordinates; {len(frame) - coordinate_info['valid']:,} rows have missing or invalid coordinates.")
+                    heat = pdk.Layer("HeatmapLayer", data=points, get_position="[longitude, latitude]", get_weight=1, radius_pixels=42, intensity=1.15, threshold=0.035)
+                    point_layer = pdk.Layer("ScatterplotLayer", data=points, get_position="[longitude, latitude]", get_radius=30, get_fill_color=[26, 75, 160, 150], pickable=True)
+                    center = [float(points["longitude"].median()), float(points["latitude"].median())]
+                    deck = pdk.Deck(layers=[heat, point_layer], initial_view_state=pdk.ViewState(latitude=center[1], longitude=center[0], zoom=10), tooltip={"text": "{label}"}, map_style="light")
+                    st.pydeck_chart(deck, width="stretch", height=540)
+                else:
+                    st.markdown("**Data pattern view** · this file has no usable coordinates, so the chart summarizes its values without assigning invented map locations.")
+                    categories = categorical_columns(frame)
+                    numeric = numeric_columns(frame)
+                    if categories:
+                        group_column = st.selectbox("Group records by", categories, key="generated_group_column")
+                        measures = ["Record count"] + numeric
+                        measure = st.selectbox("Measure", measures, key="generated_pattern_measure")
+                        working = frame.loc[frame[group_column].notna()].copy()
+                        if measure == "Record count":
+                            grouped = working.groupby(group_column).size().sort_values(ascending=False).head(30)
+                            value_name = "Records"
+                        else:
+                            working[measure] = pd.to_numeric(working[measure], errors="coerce")
+                            grouped = working.groupby(group_column)[measure].sum(min_count=1).dropna().sort_values(ascending=False).head(30)
+                            value_name = f"Total {measure}"
+                        if not grouped.empty:
+                            labels = [str(value)[:60] for value in grouped.index]
+                            height = max(3.2, min(9, 0.32 * len(grouped) + 1.5))
+                            fig, ax = plt.subplots(figsize=(10, height))
+                            ax.barh(labels[::-1], grouped.to_numpy()[::-1], color="#d95f4b")
+                            ax.set_xlabel(value_name)
+                            ax.set_ylabel(str(group_column)[:60])
+                            ax.grid(axis="x", alpha=0.22)
+                            fig.tight_layout()
+                            st.pyplot(fig, clear_figure=True)
+                            plt.close(fig)
+                            table = grouped.rename(value_name).rename_axis("Category").reset_index()
+                            table["Category"] = table["Category"].astype(str)
+                            st.dataframe(table, width="stretch", hide_index=True)
+                        else:
+                            st.info("There are no populated values to summarize in that column.")
+                    elif numeric:
+                        number_column = st.selectbox("Numeric column", numeric, key="generated_numeric_column")
+                        values = pd.to_numeric(frame[number_column], errors="coerce").dropna()
+                        if not values.empty:
+                            bins = pd.cut(values, bins=min(20, max(1, values.nunique()))).value_counts(sort=False)
+                            labels = [str(interval) for interval in bins.index]
+                            fig, ax = plt.subplots(figsize=(10, 4.5))
+                            ax.bar(range(len(bins)), bins.to_numpy(), color="#d95f4b")
+                            ax.set_xticks(range(len(bins)), labels, rotation=45, ha="right")
+                            ax.set_xlabel(str(number_column)[:60])
+                            ax.set_ylabel("Records")
+                            ax.grid(axis="y", alpha=0.22)
+                            fig.tight_layout()
+                            st.pyplot(fig, clear_figure=True)
+                            plt.close(fig)
+                        else:
+                            st.info("That numeric column has no usable values.")
+                    else:
+                        st.info("The file has rows, but no populated values that can be grouped into a chart.")
+                with st.expander("Preview uploaded rows"):
+                    st.dataframe(frame.head(100), width="stretch", hide_index=True)
+        except Exception as exc:
+            st.error(f"This file could not be loaded or visualized: {exc}")
 
-valid_dates = source["date"].dropna()
-if not valid_dates.empty:
-    min_year, max_year = int(valid_dates.dt.year.min()), int(valid_dates.dt.year.max())
-    if min_year < max_year:
-        chosen_years = st.slider("Years to show", min_year, max_year, (min_year, max_year))
-        source = source[source["date"].isna() | source["date"].dt.year.between(*chosen_years)]
-
-types = sorted(source["crash_type"].dropna().unique().tolist())
-selected_type = st.selectbox("Show crash type", ["All crash types"] + types)
-view = source if selected_type == "All crash types" else source[source["crash_type"] == selected_type]
-
-if view.empty:
-    st.warning("No crash records match these filters. Choose a wider year range or another crash type.")
-    st.stop()
-
-summary_cols = st.columns(3)
-summary_cols[0].metric("Crashes in view", f"{len(view):,}")
-summary_cols[1].metric("Roads / intersections", f"{view['road'].nunique():,}")
-summary_cols[2].metric("Dataset", "Toronto KSI" if uploaded is None else "Uploaded file")
-
-st.subheader(f"Crash concentration — {source_label}")
-st.write("Brighter, warmer areas mean more recorded crashes are close together. Use the crash-type and year filters to explore patterns.")
-show_points = st.checkbox("Show individual crash points over the heatmap", value=False)
-heat = pdk.Layer(
-    "HeatmapLayer",
-    data=view,
-    get_position="[longitude, latitude]",
-    get_weight=1,
-    radius_pixels=42,
-    intensity=1.15,
-    threshold=0.035,
-    pickable=False,
-)
-layers = [heat]
-if show_points:
-    layers.append(pdk.Layer(
-        "ScatterplotLayer", data=view, get_position="[longitude, latitude]",
-        get_radius=32, get_fill_color=[26, 75, 160, 150], pickable=True,
-    ))
-center = [float(view["longitude"].median()), float(view["latitude"].median())]
-deck = pdk.Deck(
-    layers=layers,
-    initial_view_state=pdk.ViewState(latitude=center[1], longitude=center[0], zoom=11, pitch=0),
-    tooltip={"text": "{road}\nCrash type: {crash_type}"},
-    map_style="light",
-)
-st.pydeck_chart(deck, width="stretch", height=560)
-st.caption("Heatmap intensity shows clusters of recorded crashes, not crashes per driver or per kilometre. This dataset contains killed-or-seriously-injured cases only.")
-
-left, right = st.columns([3, 2])
-with left:
-    st.subheader("Roads with the most recorded crashes")
-    road_counts = (view.groupby("road", dropna=False)
-                   .agg(**{"Recorded crashes": ("road", "size"), "Most common crash type": ("crash_type", lambda s: s.mode().iloc[0] if not s.mode().empty else "Not recorded")})
-                   .sort_values("Recorded crashes", ascending=False)
-                   .head(25).reset_index().rename(columns={"road": "Road / intersection"}))
-    st.dataframe(road_counts, width="stretch", hide_index=True)
-with right:
-    st.subheader("Crash types in view")
-    st.bar_chart(view["crash_type"].value_counts().rename_axis("Crash type"))
-
-with st.expander("Pakistan data included with the project"):
-    pakistan = accidents[accidents["source_dataset"].eq("rawalpindi_rescue1122")].copy() if "source_dataset" in accidents else pd.DataFrame()
-    if pakistan.empty:
-        st.write("The Pakistan CSV is included, but has not yet been imported into the project's local database.")
-        st.code("python -m src.ingest --file data/RTA.csv", language="powershell")
-    else:
-        st.write("These Rawalpindi Rescue 1122 source rows provide Pakistan injury and cause patterns. They have no road names or map coordinates, so they cannot be plotted on the road heatmap.")
-        a, b, c = st.columns(3)
-        a.metric("Pakistan source rows", f"{len(pakistan):,}")
-        b.metric("Rows marked fatal", f"{int(pakistan['accident_class'].fillna('').str.casefold().eq('fatal').sum()):,}")
-        c.metric("Road locations in file", "0")
-        p1, p2 = st.columns(2)
-        with p1:
-            st.write("Recorded injury types")
-            st.bar_chart(pakistan["injury_type"].fillna("Not recorded").value_counts())
-        with p2:
-            st.write("Recorded causes")
-            st.bar_chart(pakistan["cause"].fillna("Not recorded").value_counts().head(12))
-        st.caption("Repeated EcNumber values mean these are source-row counts, not verified unique-crash totals. The international Toronto heatmap must not be described as Pakistan road data.")
-
-with st.expander("Data source and how to read this map"):
+with st.expander("Sources and notes"):
     st.markdown("""
-The default dataset is the [City of Toronto killed-or-seriously-injured collision dataset](https://open.toronto.ca/dataset/motor-vehicle-collisions-involving-killed-or-seriously-injured-persons/), already included in `data/`. It provides collision locations, road names, and impact type. Its source rows can represent people involved in the same collision; this app groups rows by collision ID before counting crashes.
+Toronto data comes from the [City of Toronto Open Data Portal](https://open.toronto.ca/dataset/motor-vehicle-collisions-involving-killed-or-seriously-injured-persons/).
 
-Road totals describe this dataset and its years. They are not adjusted for traffic volume, road length, or reporting coverage, so higher totals mean more records—not necessarily higher danger per trip. The Pakistan Rescue 1122 file remains the local priority, but needs geocoded road locations before a Pakistan heatmap can be made accurately.
+Maps summarize historical reports in their source coverage. They do not forecast individual crashes. Uploaded data is plotted geographically only when usable coordinates are present.
 """)
