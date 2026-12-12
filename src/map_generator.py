@@ -34,6 +34,7 @@ def coordinate_records(frame):
     out["longitude"] = pd.to_numeric(frame[lon_col], errors="coerce")
     valid = out["latitude"].between(-90, 90) & out["longitude"].between(-180, 180)
     out = out.loc[valid].copy()
+    out["_source_index"] = out.index
     label_col = find_column(frame.columns, LABEL_ALIASES)
     if label_col:
         out["label"] = frame.loc[out.index, label_col].fillna("Location not named").astype(str).str.strip()

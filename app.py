@@ -1,5 +1,6 @@
 """Road safety maps: Toronto road-level crashes and custom data views."""
 from pathlib import Path
+import re
 
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -11,12 +12,110 @@ from src.map_generator import (
     categorical_columns, coordinate_records, looks_like_data_dictionary,
     numeric_columns,
 )
+from src.hotspot_analysis import strongest_hotspot
+from src.street_imagery import download_kartaview_image, find_nearby_photos, refresh_kartaview_photo
+from src.image_review import image_review_html
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
 TORONTO_FILE = DATA / "Motor Vehicle Collisions with KSI Data - 4326.csv"
 TORONTO_VIEW_BOUNDS = [[-80.1, 43.45], [-78.65, 44.0]]
 TORONTO_BASE_ZOOM = 10.3
+
+
+def top_counts(values, limit=6):
+    if values is None:
+        return {}
+    clean = values.dropna().astype(str).str.strip()
+    clean = clean[clean.ne("") & ~clean.str.casefold().isin((
+        "nan", "none", "unknown", "n/a", "na", "null", "not available",
+        "not recorded", "road not named", "location not named", "unspecified",
+    ))]
+    return {str(key): int(value) for key, value in clean.value_counts().head(limit).items()}
+
+
+def dominant_record_value(frame, choices):
+    """Return the most common usable value and its count for a column family."""
+    if frame is None or frame.empty:
+        return None
+    field = find_field(frame, choices)
+    counts = top_counts(frame[field], limit=1) if field else {}
+    if not counts:
+        return None
+    value, count = next(iter(counts.items()))
+    return {"value": value, "count": count}
+
+
+def dominant_time_window(frame):
+    """Summarize clock times in six-hour windows while preserving labeled bins."""
+    field = find_field(frame, ("timewindow", "timeofday", "crasthour", "timeofcrash", "hour", "time"))
+    if not field or frame.empty:
+        return None
+    header = re.sub(r"[^a-z0-9]", "", str(field).casefold())
+    values = frame[field]
+    if "hour" in header:
+        hours = pd.to_numeric(values, errors="coerce")
+    elif "datetime" in header or ("date" in header and "time" in header):
+        parsed = pd.to_datetime(values, errors="coerce")
+        hours = parsed.dt.hour
+    else:
+        # Labels such as "18 to 24" already describe a time window.
+        counts = top_counts(values, limit=1)
+        if counts:
+            value, count = next(iter(counts.items()))
+            return {"value": value, "count": count}
+        return None
+    hours = hours.where(hours.between(0, 23)).dropna()
+    if hours.empty:
+        return None
+    windows = pd.cut(hours, bins=[-1, 5, 11, 17, 23], labels=["00:00–05:59", "06:00–11:59", "12:00–17:59", "18:00–23:59"])
+    counts = windows.value_counts()
+    if counts.empty:
+        return None
+    return {"value": str(counts.idxmax()), "count": int(counts.max())}
+
+
+def focus_from_patterns(patterns):
+    text = " ".join(patterns).casefold()
+    if any(word in text for word in ("pedestrian", "ped struck", "pedestrian involved")):
+        return "Pedestrian Risk"
+    if any(word in text for word in ("single vehicle", "single motor", "skid", "rollover", "ran off", "run off")):
+        return "Single-Vehicle / Skid"
+    if any(word in text for word in (
+        "multi-vehicle", "multiple vehicle", "rear-end", "rear end", "angle",
+        "sideswipe", "head-on", "head on", "vehicle collision", "two vehicle",
+    )):
+        return "Multi-Vehicle Crash"
+    return "Other"
+
+
+def find_field(frame, choices):
+    """Choose the most likely road, category, or time column from common headers."""
+    normalized = {re.sub(r"[^a-z0-9]", "", str(column).casefold()): column for column in frame.columns}
+    for choice in choices:
+        if choice in normalized:
+            return normalized[choice]
+    for choice in choices:
+        match = next((column for name, column in normalized.items() if choice in name), None)
+        if match is not None:
+            return match
+    return None
+
+
+def usable_values(values, limit=100):
+    clean = values.dropna().astype(str).str.strip()
+    excluded = ("nan", "none", "unknown", "n/a", "na", "null", "not available", "not recorded", "road not named", "location not named", "unspecified")
+    clean = clean[clean.ne("") & ~clean.str.casefold().isin(excluded)]
+    return clean.value_counts().head(limit).index.astype(str).tolist()
+
+
+def values_as_years(values, column_name):
+    name = re.sub(r"[^a-z0-9]", "", str(column_name).casefold())
+    if "year" in name:
+        numeric = pd.to_numeric(values, errors="coerce")
+        numeric = numeric.where(numeric.between(1800, 2200)).round()
+        return numeric.astype("Int64").astype("string")
+    return pd.to_datetime(values, errors="coerce").dt.year.astype("Int64").astype("string")
 
 
 def bounded_map_view(bounds):
@@ -33,10 +132,73 @@ def bounded_map_view(bounds):
 
 
 st.set_page_config(page_title="Road safety maps", page_icon="🛣️", layout="wide")
-st.title("🛣️ Road safety maps")
-st.write("Explore the included street heatmap or create a visualization from your own data.")
 
-toronto_tab, generator_tab = st.tabs(["Street heatmap", "Generate a map"])
+
+@st.cache_data(show_spinner="Finding the busiest crash zone…")
+def cached_hotspot(records, radius_m):
+    return strongest_hotspot(records, radius_m=radius_m)
+
+
+@st.cache_data(ttl=900, show_spinner="Checking nearby KartaView photos…")
+def cached_kartaview_photos(latitude, longitude, radius_m):
+    candidates = find_nearby_photos(latitude, longitude, radius_m=radius_m, limit=30)
+    usable = []
+    for photo in candidates[:18]:
+        current = photo
+        try:
+            image_bytes, image_type = download_kartaview_image(current)
+        except Exception as exc:
+            # An explicit dead-source response will not be fixed by refetching
+            # the same metadata; refresh only transient or stale-link failures.
+            if "404 Client Error" in str(exc) or "500 Server Error" in str(exc):
+                continue
+            try:
+                current = refresh_kartaview_photo(photo)
+                image_bytes, image_type = download_kartaview_image(current)
+            except Exception:
+                continue
+        current = dict(current)
+        current["preview_bytes"] = image_bytes
+        current["preview_type"] = image_type
+        usable.append(current)
+        if len(usable) >= 6:
+            break
+    return usable
+
+
+st.markdown("""
+<style>
+.block-container {max-width: 1320px; padding-top: 1.5rem; padding-bottom: 3rem;}
+[data-testid="stAppViewContainer"] {background: radial-gradient(ellipse at 18% 0%, #183b47 0%, #0b1220 46%, #0b1220 100%);}
+[data-testid="stHeader"] {background: transparent;}
+.road-hero {padding: 1.5rem 1.8rem; margin: 0 0 1.1rem; border: 1px solid #31515d; border-radius: 22px; background: linear-gradient(112deg, rgba(18,52,61,.96), rgba(17,28,45,.94) 62%, rgba(55,45,36,.9)); box-shadow: 0 16px 48px rgba(0,0,0,.2);}
+.road-kicker {color:#79dfc4; text-transform:uppercase; letter-spacing:.16em; font-size:.72rem; font-weight:800;}
+.road-title {font-size:2.25rem; line-height:1.1; margin:.45rem 0 .5rem; font-weight:800; color:#f2f7f8;}
+.road-subtitle {font-size:1rem; color:#c0d0d4; max-width:850px; margin:0;}
+[data-testid="stTabs"] [data-baseweb="tab-list"] {gap:.45rem; border-bottom:1px solid #42616b; padding:0 .2rem;}
+[data-testid="stTabs"] [data-baseweb="tab"] {height:3.2rem; padding:0 1.15rem; border:1px solid transparent; border-radius:12px 12px 0 0; color:#c1d0d4; background:rgba(15,28,40,.78); transition:background .15s ease, border-color .15s ease, color .15s ease;}
+[data-testid="stTabs"] [data-baseweb="tab"]:hover {background:rgba(49,88,99,.82); color:#fff; border-color:#5f8b96;}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {background:linear-gradient(145deg,#1c5860,#16404c); color:#fff; border-color:#73d8c0; box-shadow:0 -2px 16px rgba(86,218,188,.18), inset 0 0 0 1px rgba(255,255,255,.07); font-weight:750;}
+[data-baseweb="popover"] {z-index:10000!important;}
+[data-baseweb="popover"] > div, [data-baseweb="menu"] {background:#101d2b!important; border:1px solid #64818d!important; border-radius:12px!important; box-shadow:0 18px 44px rgba(0,0,0,.62)!important;}
+[role="listbox"] {background:#101d2b!important; border:1px solid #64818d!important; box-shadow:0 18px 44px rgba(0,0,0,.62)!important;}
+[role="option"] {background:#101d2b!important; color:#edf6f7!important;}
+[role="option"]:hover, [role="option"][aria-selected="true"] {background:#24505b!important; color:#fff!important;}
+[data-baseweb="select"] > div {background:#172634; border-color:#526d79;}
+[data-baseweb="select"]:focus-within > div {border-color:#78dfc6; box-shadow:0 0 0 2px rgba(120,223,198,.18);}
+[data-testid="stMetric"] {background:rgba(19,35,48,.8); border:1px solid #2d4351; border-radius:16px; padding:1rem 1.1rem;}
+[data-testid="stMetricValue"] {color:#f3f8f9;}
+[data-testid="stExpander"] {border-color:#304553; border-radius:14px;}
+div.stButton > button[kind="primary"] {background:linear-gradient(100deg,#1a9d86,#65c9ad); color:#071b1a; border:0; font-weight:800;}
+</style>
+<div class="road-hero">
+  <div class="road-kicker">ROAD SIGNAL · CRASH PATTERNS → SAFER STREETS</div>
+  <div class="road-title">Road safety maps</div>
+  <p class="road-subtitle">Explore the included street heatmap, investigate its busiest crash zone, or build a view from your own location data.</p>
+</div>
+""", unsafe_allow_html=True)
+
+toronto_tab, hotspot_tab, generator_tab = st.tabs(["Street heatmap", "Hotspot review", "Generate a map"])
 
 with toronto_tab:
     st.subheader("Toronto, Canada — street and intersection crash history")
@@ -63,14 +225,23 @@ with toronto_tab:
     chosen_road = st.selectbox("Find a road or intersection", road_choices, key="toronto_road")
     if chosen_road != "All roads and intersections":
         road_data = road_data[road_data["road"] == chosen_road]
+    st.session_state["toronto_hotspot_records"] = road_data
     points = st.checkbox("Show crash locations on the heatmap", value=True)
     if road_data.empty:
         st.info("No records match these choices. Widen the year range or choose another road or crash type.")
-        st.stop()
     heat = pdk.Layer("HeatmapLayer", data=road_data, get_position="[longitude, latitude]", get_weight=1, radius_pixels=42, intensity=1.15, threshold=0.035)
     layers = [heat]
+    densest_zone = cached_hotspot(road_data, radius_m=150)
     if points:
         layers.append(pdk.Layer("ScatterplotLayer", data=road_data, get_position="[longitude, latitude]", get_radius=32, get_fill_color=[26, 75, 160, 150], pickable=True))
+    if densest_zone:
+        layers.append(pdk.Layer(
+            "ScatterplotLayer",
+            data=[{"longitude": densest_zone["longitude"], "latitude": densest_zone["latitude"]}],
+            get_position="[longitude, latitude]", get_radius=150, radius_units="meters",
+            radius_min_pixels=5, radius_max_pixels=36, stroked=True, filled=False,
+            get_line_color=[18, 128, 111, 240], line_width_min_pixels=3,
+        ))
     if chosen_road != "All roads and intersections":
         center = [float(road_data["longitude"].median()), float(road_data["latitude"].median())]
         zoom = 13
@@ -87,6 +258,8 @@ with toronto_tab:
         tooltip={"text": "{road}\nCrash type: {crash_type}"}, map_style="light",
     )
     st.pydeck_chart(deck, width="stretch", height=560)
+    if densest_zone:
+        st.caption(f"Highest-count zone highlighted · {densest_zone['crashes']:,} records within 150 m. Open Hotspot review for a breakdown and nearby street photos.")
     roads = road_data.groupby("road").agg(**{"Recorded crashes": ("road", "size"), "Most common type": ("crash_type", lambda x: x.mode().iloc[0] if not x.mode().empty else "")}).sort_values("Recorded crashes", ascending=False).head(25).reset_index().rename(columns={"road": "Road / intersection"})
     st.subheader("Roads with the most records")
     st.dataframe(roads, width="stretch", hide_index=True)
@@ -98,6 +271,7 @@ with generator_tab:
     uploaded = st.file_uploader("Choose a data file", type=["csv", "xlsx"], key="generated_map_upload")
     if uploaded is not None:
         try:
+            st.session_state.pop("uploaded_hotspot_source", None)
             frame = read_crash_file(uploaded, uploaded.name)
             if looks_like_data_dictionary(frame, uploaded.name):
                 st.warning("This file is a data dictionary: it describes the dataset's fields but does not contain crash records or coordinates, so it cannot produce a crash map.")
@@ -109,15 +283,33 @@ with generator_tab:
                 st.caption(f"{len(frame):,} rows · {len(frame.columns):,} columns")
                 points, coordinate_info = coordinate_records(frame)
                 if points is not None and not points.empty:
+                    st.session_state["uploaded_hotspot_source"] = {
+                        "name": uploaded.name,
+                        "frame": frame,
+                        "points": points,
+                    }
                     st.markdown("**Geographic heatmap** · plotted from the latitude and longitude values in your file.")
                     if coordinate_info["valid"] < len(frame):
                         st.caption(f"Showing {coordinate_info['valid']:,} rows with valid coordinates; {len(frame) - coordinate_info['valid']:,} rows have missing or invalid coordinates.")
                     heat = pdk.Layer("HeatmapLayer", data=points, get_position="[longitude, latitude]", get_weight=1, radius_pixels=42, intensity=1.15, threshold=0.035)
                     point_layer = pdk.Layer("ScatterplotLayer", data=points, get_position="[longitude, latitude]", get_radius=30, get_fill_color=[26, 75, 160, 150], pickable=True)
+                    densest_zone = cached_hotspot(points, radius_m=150)
+                    layers = [heat, point_layer]
+                    if densest_zone:
+                        layers.append(pdk.Layer(
+                            "ScatterplotLayer",
+                            data=[{"longitude": densest_zone["longitude"], "latitude": densest_zone["latitude"]}],
+                            get_position="[longitude, latitude]", get_radius=150, radius_units="meters",
+                            radius_min_pixels=5, radius_max_pixels=36, stroked=True, filled=False,
+                            get_line_color=[18, 128, 111, 240], line_width_min_pixels=3,
+                        ))
                     center = [float(points["longitude"].median()), float(points["latitude"].median())]
-                    deck = pdk.Deck(layers=[heat, point_layer], initial_view_state=pdk.ViewState(latitude=center[1], longitude=center[0], zoom=10), tooltip={"text": "{label}"}, map_style="light")
+                    deck = pdk.Deck(layers=layers, initial_view_state=pdk.ViewState(latitude=center[1], longitude=center[0], zoom=10), tooltip={"text": "{label}"}, map_style="light")
                     st.pydeck_chart(deck, width="stretch", height=540)
+                    if densest_zone:
+                        st.caption(f"Highest-count zone highlighted · {densest_zone['crashes']:,} records within 150 m. Open Hotspot review for a breakdown and nearby street photos.")
                 else:
+                    st.session_state.pop("uploaded_hotspot_source", None)
                     st.markdown("**Data pattern view** · this file has no usable coordinates, so the chart summarizes its values without assigning invented map locations.")
                     categories = categorical_columns(frame)
                     numeric = numeric_columns(frame)
@@ -173,6 +365,210 @@ with generator_tab:
         except Exception as exc:
             st.error(f"This file could not be loaded or visualized: {exc}")
 
+with hotspot_tab:
+    st.subheader("Investigate the highest-count zone")
+    st.write("The app finds the circle with the most recorded crash points within your chosen distance. It describes patterns in those records; the count alone cannot prove why crashes happened or measure per-trip risk.")
+
+    source_options = {"Toronto crash map": st.session_state.get("toronto_hotspot_records")}
+    uploaded_source = st.session_state.get("uploaded_hotspot_source")
+    if uploaded_source:
+        source_options[f"Uploaded file · {uploaded_source['name']}"] = uploaded_source
+    active_sources = [name for name, value in source_options.items() if value is not None]
+    if not active_sources:
+        st.info("Load the Toronto map data or upload a file with latitude and longitude values to start a hotspot review.")
+    else:
+        selected_source = st.selectbox("Dataset", active_sources, key="hotspot_source_choice")
+        search_radius = st.slider("Hotspot search distance", 75, 500, 150, step=25, format="%d m", key="hotspot_radius")
+        source = source_options[selected_source]
+        if isinstance(source, dict):
+            uploaded_frame = source["frame"]
+            coordinates = source["points"]
+            full_event_rows = uploaded_frame.loc[coordinates["_source_index"].tolist()]
+            hotspot = cached_hotspot(coordinates, search_radius)
+            if hotspot:
+                index_values = hotspot["records"]["_source_index"].tolist()
+                event_rows = uploaded_frame.loc[index_values]
+            else:
+                event_rows = pd.DataFrame()
+        else:
+            uploaded_frame = None
+            full_event_rows = source
+            hotspot = cached_hotspot(source, search_radius)
+            event_rows = hotspot["records"] if hotspot else pd.DataFrame()
+
+        if not hotspot:
+            st.warning("There are no valid coordinate records to review in this selection.")
+        else:
+            share = 100 * hotspot["crashes"] / max(1, hotspot["valid_records"])
+            metric_a, metric_b, metric_c = st.columns(3)
+            metric_a.metric("Records in busiest zone", f"{hotspot['crashes']:,}")
+            metric_b.metric("Share of mapped records", f"{share:.1f}%")
+            metric_c.metric("Search distance", f"{hotspot['radius_m']} m")
+            st.caption(f"Center: {hotspot['latitude']:.5f}, {hotspot['longitude']:.5f} · This identifies the densest recorded area, not a statistically adjusted crash risk.")
+
+            road_field = find_field(full_event_rows, (
+                "roadname", "streetname", "onstreetname", "primaryroad", "road", "street",
+                "intersection", "crossstreet", "address", "location",
+            ))
+            pattern_field = find_field(full_event_rows, (
+                "crashtype", "collisiontype", "accidenttype", "injurytype", "severity",
+                "accidentclass", "acclass", "impacttype", "contributingfactorvehicle1",
+                "contributingfactor", "cause", "factor",
+            ))
+            time_field = find_field(full_event_rows, (
+                "year", "crashdate", "collisiondate", "accdate", "date", "datetime", "time",
+            ))
+
+            road_values = usable_values(full_event_rows[road_field]) if road_field else []
+            pattern_values = usable_values(full_event_rows[pattern_field]) if pattern_field else []
+            available_years = []
+            if time_field:
+                available_years = sorted(
+                    values_as_years(full_event_rows[time_field], time_field).dropna().unique().tolist(),
+                    key=lambda value: int(value),
+                )
+
+            filter_a, filter_b, filter_c = st.columns(3)
+            road_filter, pattern_filter, year_filter = "All locations", "All patterns", "All years"
+            with filter_a:
+                if road_field and road_values:
+                    road_filter = st.selectbox("Road or location", ["All locations"] + road_values, key="hotspot_road_value")
+                else:
+                    st.caption("Road names are not available in this file.")
+            with filter_b:
+                if pattern_field and pattern_values:
+                    pattern_filter = st.selectbox("Crash category or recorded factor", ["All patterns"] + pattern_values, key="hotspot_pattern_value")
+                else:
+                    st.caption("Crash type details are not available in this file.")
+            with filter_c:
+                if time_field and available_years:
+                    year_filter = st.selectbox("Year", ["All years"] + available_years, key="hotspot_year_value")
+                else:
+                    st.caption("Dates or years are not available in this file.")
+
+            analysis_rows = event_rows.copy()
+            if road_field and road_filter != "All locations":
+                analysis_rows = analysis_rows.loc[analysis_rows[road_field].astype(str).str.strip() == road_filter]
+            if pattern_field and pattern_filter != "All patterns":
+                analysis_rows = analysis_rows.loc[analysis_rows[pattern_field].astype(str).str.strip() == pattern_filter]
+            if time_field and year_filter != "All years":
+                event_years = values_as_years(analysis_rows[time_field], time_field)
+                analysis_rows = analysis_rows.loc[(event_years == year_filter).fillna(False)]
+
+            st.caption(f"Showing {len(analysis_rows):,} of {hotspot['crashes']:,} records in this hotspot with the selected filters.")
+            road_counts = top_counts(analysis_rows[road_field]) if road_field else {}
+            category_counts = top_counts(analysis_rows[pattern_field]) if pattern_field else {}
+            year_counts = {}
+            if time_field:
+                years = values_as_years(analysis_rows[time_field], time_field).dropna()
+                year_counts = {str(year): int(count) for year, count in years.value_counts().sort_index().items()}
+            if road_counts:
+                st.markdown("**Most common roads or locations in this zone**")
+                st.dataframe(pd.DataFrame({"Road / location": list(road_counts), "Records": list(road_counts.values())}), width="stretch", hide_index=True)
+            if category_counts:
+                st.markdown("**Most common recorded crash patterns**")
+                st.dataframe(pd.DataFrame({"Recorded category": list(category_counts), "Records": list(category_counts.values())}), width="stretch", hide_index=True)
+            if year_counts:
+                st.markdown("**Records by year**")
+                st.dataframe(pd.DataFrame({"Year": list(year_counts), "Records": list(year_counts.values())}), width="stretch", hide_index=True)
+
+            st.divider()
+            st.markdown("### What the records show")
+            st.write(f"The busiest {search_radius}-metre zone contains **{hotspot['crashes']:,} of {hotspot['valid_records']:,}** mapped records ({share:.1f}%).")
+            if road_counts:
+                leading_road, leading_road_count = next(iter(road_counts.items()))
+                st.write(f"The most common road or location label is **{leading_road}** ({leading_road_count:,} records in this zone).")
+            if category_counts:
+                leading_value, leading_count = next(iter(category_counts.items()))
+                zone_values = event_rows[pattern_field].dropna().astype(str).str.strip()
+                zone_values = zone_values[zone_values.ne("") & ~zone_values.str.casefold().isin(("nan", "none", "unknown", "n/a"))]
+                outside_rows = full_event_rows.drop(index=event_rows.index, errors="ignore")
+                outside_values = outside_rows[pattern_field].dropna().astype(str).str.strip()
+                outside_values = outside_values[~outside_values.str.casefold().isin((
+                    "nan", "none", "unknown", "n/a", "na", "null", "not available",
+                    "not recorded", "unspecified",
+                ))]
+                zone_share = 100 * leading_count / max(1, len(zone_values))
+                if outside_values.empty:
+                    st.write(f"The most frequent recorded pattern is **{leading_value}** ({leading_count:,} records in this zone; {zone_share:.1f}% of records with a value). No records outside this zone are available for comparison.")
+                else:
+                    outside_share = 100 * int(outside_values.eq(leading_value).sum()) / len(outside_values)
+                    st.write(f"The most frequent recorded pattern is **{leading_value}** ({leading_count:,} records in this zone; {zone_share:.1f}% of records with a value). It appears in {outside_share:.1f}% of records outside this zone.")
+            else:
+                st.write("There are no recorded crash-pattern details to summarize for these filters.")
+            if year_counts:
+                leading_year = max(year_counts, key=year_counts.get)
+                st.write(f"The busiest recorded year in this zone is **{leading_year}** ({year_counts[leading_year]:,} records).")
+            st.caption("Crash counts are not adjusted for traffic volume or road length.")
+
+            st.divider()
+            st.markdown("### Nearby street images")
+            st.write("Select a KartaView photo near this hotspot. Its preview and the street-safety scan are separate below.")
+            try:
+                photos = cached_kartaview_photos(hotspot["latitude"], hotspot["longitude"], 500)
+            except Exception:
+                photos = []
+                st.info("Nearby street photos are temporarily unavailable. The crash-data review remains above.")
+            if photos:
+                photo_index = st.selectbox(
+                    "Nearby photo",
+                    range(len(photos)),
+                    format_func=lambda index: (
+                        f"{photos[index]['distance_m']} m away"
+                        + (f" · {photos[index]['captured']}" if photos[index]["captured"] else "")
+                    ),
+                    key=f"hotspot_photo_{hotspot['latitude']:.3f}_{hotspot['longitude']:.3f}",
+                )
+                photo = photos[photo_index]
+                time_record = dominant_time_window(analysis_rows)
+                weather_record = dominant_record_value(analysis_rows, (
+                    "weathercondition", "weather", "atmosphericcondition", "roadweather",
+                ))
+                lighting_record = dominant_record_value(analysis_rows, (
+                    "lightingcondition", "lightcondition", "lightconditions", "lighting", "light",
+                ))
+                leading_pattern = next(iter(category_counts.items()), None)
+                focus = focus_from_patterns(category_counts.keys())
+                road_name = next(iter(road_counts), f"Near {hotspot['latitude']:.5f}, {hotspot['longitude']:.5f}")
+                time_text = f"{time_record['value']} ({time_record['count']:,})" if time_record else "time window not recorded"
+                weather_text = f"{weather_record['value']} ({weather_record['count']:,})" if weather_record else "not recorded"
+                lighting_text = f"{lighting_record['value']} ({lighting_record['count']:,})" if lighting_record else "not recorded"
+                snapshot_text = (
+                    f"RECORD SNAPSHOT: {len(analysis_rows):,} past incidents; most often {time_text}; "
+                    f"mostly {weather_text} weather and {lighting_text} lighting."
+                )
+                context = {
+                    "road": road_name,
+                    "focus": focus,
+                    "snapshot": snapshot_text,
+                    "patterns": list(category_counts)[:4],
+                    "patternEvidence": (
+                        f"Yes, {leading_pattern[0]} appears in {leading_pattern[1]:,} records"
+                        if leading_pattern else ""
+                    ),
+                    "weather": weather_record["value"] if weather_record else "",
+                    "lighting": lighting_record["value"] if lighting_record else "",
+                    "captured": photo.get("captured", ""),
+                    "imageUrls": photo["image_urls"],
+                }
+                image_bytes = photo["preview_bytes"]
+                image_type = photo["preview_type"]
+                context["captured"] = photo.get("captured", context["captured"])
+                context["imageUrls"] = photo["image_urls"]
+
+                with st.container(border=True):
+                    st.markdown("**Photo preview**")
+                    st.image(image_bytes, caption=f"KartaView photo · {photo['distance_m']} m away")
+                with st.container(border=True):
+                    st.markdown("**Street-safety scan**")
+                    st.iframe(
+                        image_review_html(context, image_bytes, image_type),
+                        height=1450, width="stretch", alt="Hotspot street-safety scan based on a KartaView photo",
+                    )
+                st.link_button("Open this location in KartaView", photo["source_url"])
+                st.caption("© Grab and KartaView Contributors · CC BY-SA 4.0. Photos may be older than the crash records.")
+            else:
+                st.info("No nearby KartaView photos could be opened for this hotspot. The crash-record review remains available above.")
 with st.expander("Sources and notes"):
     st.markdown("""
 Toronto data comes from the [City of Toronto Open Data Portal](https://open.toronto.ca/dataset/motor-vehicle-collisions-involving-killed-or-seriously-injured-persons/).

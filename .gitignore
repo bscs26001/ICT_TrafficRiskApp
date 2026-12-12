@@ -4,6 +4,9 @@ __pycache__/
 venv/
 *.db
 *.sqlite*
+.env
+.env.*
+!.env.example
 artifacts/*.joblib
 data/rawalpindi_rta.xlsx
 data/rawalpindi_rta.csv
